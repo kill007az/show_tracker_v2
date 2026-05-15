@@ -1,10 +1,15 @@
-# Watchlist MCP Host
+# ✨ Shiny Dex — MCP Host for Shiny Pokémon Hunting
 
-A from-scratch MCP **host** built on FastMCP + Prefab. The dynamic right-hand
-panel is composed exclusively from Prefab components — no hand-written HTML/JS
-ever lands in the dynamic side. The agent runs a deliberate **plan-then-render**
-loop, can stack multiple widgets per turn, and produces real interactive UI
-(buttons, sliders, switches, accordions) — not just static reports.
+A from-scratch MCP **host** built on FastMCP + Prefab + Gemini, specialized for
+shiny Pokémon hunting. Look up any Pokémon and see its regular and **shiny**
+sprites side-by-side, start hunts with method/charm/chain bonuses, tap a live
+encounter counter that persists on every click, visualize cumulative odds, and
+celebrate when you catch one.
+
+The dynamic right-hand panel is composed exclusively from Prefab components —
+no hand-written HTML/JS ever lands in the dynamic side.
+
+> Branch: `shiny-dex` (forked from the original `master` show-tracker example).
 
 ## Architecture
 
@@ -12,45 +17,56 @@ loop, can stack multiple widgets per turn, and produces real interactive UI
 ┌──────────────────────────── Browser ────────────────────────────┐
 │  Sidebar (20%, resizable)        │  Dynamic side (Prefab only)  │
 │  • chat transcript               │  <iframe src="/current">     │
-│  • tool log + render plan box    │      ↑ swapped each turn     │
-│  • prominent "thinking…" banner  │      (one composed PrefabApp │
-│  • input box, Clear All button   │       page per turn)         │
+│  • tool log + render plan        │      ↑ swapped each turn     │
+│  • "thinking…" banner            │      (one composed PrefabApp │
+│  • Clear All (wipes session +    │       page per turn)         │
+│    hunts.json + shiny_dex.json)  │                              │
 └────────────────┬─────────────────┴──────────────────────────────┘
-                 │ POST /chat
-                 ▼
-       ┌──────────────────────────────────┐
-       │  FastAPI host  (app/main.py)     │
-       │  + Session(agent loop)           │  ← Gemini function-calling
-       └────────────┬─────────────────────┘
+                 │ POST /chat                      │ POST /api/hunts/{id}/…
+                 ▼                                 ▼
+       ┌─────────────────────────────────────────────────┐
+       │  FastAPI host (app/main.py)                     │
+       │  + Session(agent loop)  + live-counter routes   │
+       └────────────┬────────────────────────────────────┘
                     │ tool.run(args) in-process
                     ▼
-       ┌──────────────────────────────────┐
-       │  FastMCP server (app/mcp_server) │
-       │   data tools (3)                 │  ← suggest_show_names, fetch_shows,
-       │   render_* tools (13)            │     watchlist (CRUD on watchlist.json)
-       └──────────────────────────────────┘
+       ┌─────────────────────────────────────────────────┐
+       │  FastMCP server (app/mcp_server.py)             │
+       │   suggest_pokemon  →  Gemini (theme → names)    │
+       │   fetch_pokemon    →  PokeAPI (sprites + stats) │
+       │   hunts            →  CRUD hunts.json           │
+       │   shiny_dex        →  CRUD shiny_dex.json       │
+       │   calc_odds        →  pure-math shiny odds      │
+       │   render_*  (13)   →  Prefab widgets            │
+       └─────────────────────────────────────────────────┘
 ```
 
 ### Two-phase agent loop
 
-Every user turn runs in two explicit phases. This is the most important design
-decision in the project — it prevents the agent from silently overwriting one
-widget with another and gives you a visible "what is it about to draw?" trail.
+Every user turn runs in two explicit phases. Same design as the show-tracker
+parent: it prevents silent widget overwrites and surfaces "what is the agent
+about to draw?" in the sidebar.
 
-**Phase 1 — Plan.**
-Gemini sees only the *data tools* and one virtual terminal tool,
-`propose_ui(widgets=[…], reasoning="…")`. The render tools are NOT exposed, so
-the model literally cannot draw directly. It fetches data, manipulates the
-watchlist, then declares its render plan as a list of widget specs.
+**Phase 1 — Plan.** Gemini sees only data tools + one terminal tool
+`propose_ui(widgets=[…], reasoning="…")`. Render tools are NOT exposed.
 
-**Phase 2 — Render.**
-The server validates the plan, composes every widget in the list into ONE
-`PrefabApp` page (stacked vertically), and serves it to the iframe. The sidebar
-also displays the plan: chosen widget(s) + the model's 1-sentence reasoning.
+**Phase 2 — Render.** Server validates the plan and composes every widget in
+the list into ONE `PrefabApp` page, then serves it to the iframe.
 
-This means a request like *"show my watchlist as a table AND bar-chart their
-ratings"* produces both views on one scrollable page — in user-asked order —
-rather than the second render quietly clobbering the first.
+### Live-counter persistence
+
+The hero widget (`render_hunt_tracker`) is built for real shiny-hunting
+ergonomics: tap +1 a thousand times without ever leaving the page.
+
+Every counter button does two things in parallel:
+1. **`SetState`** updates client-side state — instant visual feedback.
+2. **`Fetch.post("/api/hunts/{id}/increment", body={"count": +1})`** persists
+   the change to `hunts.json` on the spot. On success the server's
+   authoritative count is written back into client state, so the counter
+   stays consistent even if you mash the buttons faster than the network can
+   keep up.
+
+Result: every tap persists; reload the page and your count is still there.
 
 ## Tools
 
@@ -58,98 +74,98 @@ rather than the second render quietly clobbering the first.
 
 | Tool | Purpose |
 |---|---|
-| `suggest_show_names(query, count)` | **Important.** Gemini-backed brainstorm: vague query (`"drama"`, `"shows like Breaking Bad"`) → list of real show titles. Call this FIRST for any genre/mood query because the next tool is title-only. |
-| `fetch_shows(query, limit)` | Search **TVMaze** by show title. Best when the query is already a specific title. |
-| `watchlist(action, show?, show_id?)` | `list / add / remove / clear` against `watchlist.json`. |
+| `suggest_pokemon(query, count)` | **Gemini-backed.** PokeAPI is name-based, so semantic queries (`"ghost types in Sword/Shield"`, `"good masuda eggs"`, `"shiny-locked legendaries"`) need to be translated to real names first. Returns lowercase PokeAPI slugs (`"alolan-vulpix"`, `"giratina-origin"`). |
+| `fetch_pokemon(name_or_id)` | **PokeAPI lookup.** Returns sprites (regular + **shiny** + animated where available), stats, types, abilities, dex entry, generation, legendary/mythical flags. |
+| `hunts(action, hunt?, hunt_id?, count?)` | `list / start / increment / set_count / complete / cancel / clear` on `hunts.json`. `complete` moves a hunt into `shiny_dex.json`. |
+| `shiny_dex(action, entry?, pokemon?)` | `list / add / remove / clear` on `shiny_dex.json`. |
+| `calc_odds(method, base_gen, charm, encounters)` | Pure-math shiny odds. Supports `gen2-5` (1/8192) and `gen6+` (1/4096) bases, all standard methods (random, masuda, chain-fishing, SOS, catch-combo, mass outbreak, Dynamax Adventure, raid-event), and the +2-roll shiny-charm bonus. Returns per-encounter probability, 1-in-N, cumulative probability, and median encounters. |
 
 ### Render tools (Prefab widgets)
 
+**Pokémon visualization**
 | Tool | What you get |
 |---|---|
-| `render_show_grid` | Responsive card grid (poster, rating badge, summary) |
-| `render_show_table` | Sortable, searchable `DataTable` |
-| `render_show_detail` | Single-show page (poster + metadata + summary) |
-| `render_bar_chart_ratings` | Bar chart of show ratings |
-| `render_pie_chart_genres` | Pie chart of genre distribution |
-| `render_line_chart_premiered` | Line chart of rating vs premiere date |
-| `render_metric_dashboard` | KPI cards (totals / average / top) + table |
-| `render_message` | Plain markdown panel for status / errors |
-| **`render_quiz`** ⚡ | **Interactive.** Tabs per question; A/B/C/D `Button`s use `SetState` to write the pick into client state; `If/Elif/Else` blocks instantly reveal a green ✅ or red ❌ card with the explanation. Includes Reset / Try-again buttons. |
-| **`render_counter`** ⚡ | `+ / − / Reset` for tallies ("episodes watched"). |
-| **`render_rating_filter`** ⚡ | `Slider` bound to a state key, with a live Badge of the current threshold, sitting over a searchable show table. |
-| **`render_toggle_summaries`** ⚡ | A `Switch` whose state hides/reveals the markdown summary on every card simultaneously via `If`. |
-| **`render_accordion_faq`** ⚡ | Collapsible Prefab `Accordion` — great for ranked lists, episode notes, FAQ-style breakdowns. |
+| `render_pokemon_detail` | **The visual centerpiece.** Regular vs **SHINY** sprite side-by-side, type badges, stat bars, dex entry, height/weight/abilities. |
+| `render_pokemon_grid` | Card grid of Pokémon (official artwork + types + BST). |
+| `render_stat_bar_chart` | Grouped bar chart of HP/Atk/Def/SpA/SpD/Spe across multiple Pokémon. |
+| `render_type_pie` | Pie chart of type distribution across a list. |
 
-⚡ = client-side state via Prefab's `SetState` actions. Each interactive widget
-declares its initial state via a `_state_*` function; `compose()` aggregates
-those into one namespaced `PrefabApp(state=…)` dict so multiple widgets on the
-same page don't collide.
+**Hunt management** ✨
+| Tool | What you get |
+|---|---|
+| **`render_hunt_tracker(hunt_id)`** | **HERO WIDGET.** Big shiny sprite + giant encounter count + `+1 / +10 / +50 / −1 / Reset / Mark Caught` buttons. Every button persists to `hunts.json` via `Fetch.post` on the spot. Live cumulative-odds % in the counter card. Progress bar against the median encounter count. |
+| `render_hunt_list` | All active hunts as cards, with method, current count, cumulative %, and game tag. |
+| `render_shiny_dex_grid` | Your trophy room — every caught shiny with its sprite, method, and encounter count. |
+| `render_dashboard` | KPIs: total caught, active hunts, longest/shortest hunt, favourite method (with chart). |
 
-### Quiz answer-text contract
+**Odds**
+| Tool | What you get |
+|---|---|
+| `render_odds_curve` | Line chart of cumulative shiny probability vs encounter number, for a given method config. |
+| `render_method_compare` | Bar chart comparing all methods' median-encounters-to-find at a given base-gen + charm config, plus a sortable table. |
 
-The agent is required to put `answer` as the **verbatim text** of one of the
-choices (not `"A"`/`"B"`), because LLMs routinely shuffle the choices vs the
-answer letter. The widget calls `_resolve_correct_letter(answer, choices)` to
-derive the right letter at render time, with fallbacks for index / single-letter
-inputs and a case-insensitive substring match. If nothing resolves, the widget
-shows a yellow ⚠ data-error card naming the offending answer — so bad data is
-visible instead of silently marking every pick wrong.
+**Other**
+| Tool | What you get |
+|---|---|
+| `render_quiz` | Interactive quiz (Pokémon trivia, type matchups, dex numbers). Verbatim-text answers — see "Quiz answer contract" in the parent README. |
+| `render_accordion_pokedex` | Collapsible per-Pokémon entries. |
+| `render_message` | Plain markdown panel for status / errors. |
+
+### Server-side data hydration
+
+A handful of render widgets (`render_hunt_tracker`, `render_hunt_list`,
+`render_shiny_dex_grid`, `render_dashboard`) take only **identifiers** in their
+`args` (or nothing). The server's `compose()` hydrates them from disk just
+before render — so the agent never has to embed the full hunts/dex dataset into
+its tool call. Smaller plans, less Gemini bandwidth, no stale data.
 
 ## Setup
 
 ```powershell
-# 1. Conda env
+# 1. Conda env (already exists if you came from the show-tracker branch)
 conda create -n prefab-assign python=3.11 -y
 conda activate prefab-assign
 pip install -r requirements.txt
 
 # 2. API key
-copy .env.example .env     # then fill in GEMINI_API_KEY and (optional) GEMINI_MODEL
+copy .env.example .env     # fill in GEMINI_API_KEY and (optional) GEMINI_MODEL
 
 # 3. Run
 uvicorn app.main:app --reload --port 8000
 # open http://localhost:8000
 ```
 
-Agent activity streams to your terminal as the turn runs:
-
-```
-┌─ turn[default] user: suggest 5 crime drama shows and quiz me on breaking bad
-│  PHASE 1 — gather + plan
-│  step 1: calling gemini-2.0-flash …
-│  → tool: suggest_show_names args={'query': 'crime drama', 'count': 5}
-│  ← result: ['Breaking Bad', 'The Wire', 'True Detective', …]
-│  → tool: fetch_shows args={'query': 'Breaking Bad'}
-│  …
-│  → tool: propose_ui args={'widgets': [...], 'reasoning': '…'}
-│  ★ PLAN: 2 widget(s) ['render_show_grid', 'render_quiz'] — …
-│  PHASE 2 — render
-│  ✓ composed 2 widget(s) (7842 bytes)
-└─ turn done. tool_calls=8 plan=['render_show_grid', 'render_quiz']
-```
-
 ## Try it
 
 ```
-suggest 6 great crime drama shows, add them to my watchlist,
-then make a clickable quiz on Breaking Bad
+start a shiny hunt for ralts in pokemon violet, mass outbreak, with charm
 ```
 
 ```
-show my watchlist as a table AND bar-chart their ratings AND
-give me a counter to track episodes watched
+fetch gardevoir and show me regular vs shiny
 ```
 
 ```
-let me filter my watchlist by minimum rating
+compare shiny hunting methods with the shiny charm
 ```
 
 ```
-toggle summaries off and on for my watchlist
+plot the odds curve for masuda method with charm out to 5000 eggs
 ```
 
-**Clear All** wipes the conversation, resets `watchlist.json` to `[]`, and
-re-renders the empty state.
+```
+suggest 6 pseudo-legendaries and bar-chart their base stats
+```
+
+```
+quiz me on type matchups
+```
+
+```
+show my hunter dashboard
+```
+
+Then start mashing **+1** on the hunt tracker — every tap writes to disk.
 
 ## HTTP surface
 
@@ -157,46 +173,49 @@ re-renders the empty state.
 |---|---|---|
 | `/` | GET | Static shell (sidebar + iframe) |
 | `/current` | GET | Latest composed Prefab HTML for the iframe |
-| `/chat` | POST | One full agent turn → `{reply, tool_calls, transcript, plan, has_html}` |
-| `/clear` | POST | Wipe session + watchlist + dynamic side |
-| `/transcript` | GET | Replay the current session (used on page load) |
+| `/chat` | POST | One full agent turn |
+| `/clear` | POST | Wipe session + `hunts.json` + `shiny_dex.json` |
+| `/transcript` | GET | Replay current session (used on page load) |
+| `/api/hunts/{id}/increment` | POST | `{count: int}` → updates `encounter_count`, returns new count. Called from inside Prefab via `Fetch.post`. |
+| `/api/hunts/{id}/set_count` | POST | `{count: int}` → sets `encounter_count` absolute. |
+| `/api/hunts/{id}/complete` | POST | Moves hunt → dex, returns the caught entry. |
 
 ## Layout
 
 ```
 app/
-  main.py        FastAPI app + routes + root logging
-  agent.py       Gemini two-phase agent loop (in-process FastMCP)
-                   • RENDER_TOOLS / DATA_TOOLS / PROPOSE_UI
-                   • _sanitize_schema(JSON Schema → Gemini)
-                   • Session.turn() phases + sidebar plan capture
-  mcp_server.py  FastMCP server: suggest_show_names, fetch_shows,
-                 watchlist, 13× render_* tools
+  main.py        FastAPI app + chat + counter API
+  agent.py       Two-phase Gemini agent loop
+  mcp_server.py  FastMCP server: data tools + render_* tools
+                   • compute_odds()       shared math
+                   • METHOD_ROLLS         roll counts per method
+                   • BASE_ODDS            gen2-5 vs gen6+
   widgets.py     Prefab widget builders
-                   • _section_*  (emit components into current context)
-                   • _state_*    (initial client-side state per widget)
-                   • compose([{widget, args}, ...]) → ONE PrefabApp.html()
-                   • _resolve_correct_letter for the quiz contract
+                   • _section_* / _state_*
+                   • _odds_for / TYPE_COLORS / STAT_KEYS
+                   • compose() with server-side data hydration
+                   • hunt_tracker built on SetState + Fetch.post
 static/
-  index.html     Shell — sidebar + iframe + chat input (only hand-written HTML)
+  index.html     Shell — sidebar + iframe
   app.js         Resize, optimistic user bubble, plan box, clear handler
-  style.css      Dark theme + pulsing "thinking…" banner
-watchlist.json   Local persistence (wiped on /clear)
+  style.css      Dark theme + pulsing thinking banner
+hunts.json       Active hunts (persisted)
+shiny_dex.json   Caught shinies (persisted)
 .env.example     GEMINI_API_KEY, GEMINI_MODEL
 requirements.txt
 ```
 
 ## Notes / non-goals
 
-- **One renderer per turn.** The dynamic side reloads a single `PrefabApp` page
-  inside the iframe each turn. There's no diffing or partial updates — the
-  agent stacks every widget it wants into the plan list, and the server emits
-  one page from that. Interactive state (slider position, picked quiz answer,
-  counter value) persists *within* a page but is reset when the next turn
-  composes a new page. This is by design — the agent owns the layout.
-- **No prefab serve.** We use FastAPI + a hand-rolled static shell because we
-  need full control of the sidebar/agent loop UI. The dynamic side is still
-  100% Prefab — `PrefabApp.html()` is the only HTML emitter inside the iframe.
-- **In-process MCP.** The FastAPI host and the FastMCP server live in the same
-  Python process; tools are invoked via `tool.run(args)`. No stdio transport,
-  no separate MCP server process. Trivially swappable if you want one.
+- **Counter persistence is real but optimistic.** Local state increments instantly;
+  the Fetch call writes to disk. If the network drops, you see an error toast and
+  the local count may have drifted by a few — refresh the tracker (any chat turn
+  re-renders it from disk) to resync.
+- **Sprite caching at hunt-start.** The agent is prompted to copy `sprite_shiny`
+  from `fetch_pokemon` into the hunt dict when starting a hunt, so the tracker
+  widget can display the sprite without an extra API call on each render.
+- **One renderer per turn.** The hunt-tracker page is re-rendered when the next
+  chat turn fires. Counter state survives because it lives in `hunts.json`, not
+  in the iframe; the new render reads the current count back from disk.
+- **`/clear` is destructive.** It wipes the chat *and* both JSON files. There's
+  no undo. Use the agent's `hunts(cancel, hunt_id)` for surgical removals.

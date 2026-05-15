@@ -1,0 +1,15 @@
+[
+  {
+    "pokemon": "charmander",
+    "sprite_shiny": "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/shiny/4.png"
+  },
+  {
+    "pokemon": "rattata",
+    "method": "mass_outbreak",
+    "game": "violet",
+    "encounters_taken": 52,
+    "caught_at": 1778855175,
+    "notes": "",
+    "sprite_shiny": "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/shiny/19.png"
+  }
+]

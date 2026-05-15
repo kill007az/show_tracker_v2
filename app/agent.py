@@ -1,18 +1,8 @@
-"""Gemini-powered agent loop over the FastMCP tool registry.
+"""Gemini-powered agent loop — Shiny Pokémon Hunt Tracker.
 
 Two-phase design:
-
-  Phase 1 — PLAN
-    Model has data tools (fetch_shows, watchlist) and one terminal tool
-    `propose_ui(widget, args, reasoning)`. Render tools are NOT exposed.
-    Model must call propose_ui exactly once when ready to draw.
-
-  Phase 2 — RENDER
-    Server validates the plan and executes the chosen render_* tools.
-
-Public surface:
-    Session(...).turn(text)  → {"reply", "html", "tool_calls", "plan"}
-    Session.clear()
+  Phase 1 — PLAN. Data tools + propose_ui only.
+  Phase 2 — RENDER. Server composes widgets into one PrefabApp page.
 """
 from __future__ import annotations
 
@@ -21,7 +11,11 @@ import logging
 import os
 from typing import Any
 
+import random
+import time
+
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types as gtypes
 
 from app.mcp_server import mcp
@@ -29,125 +23,172 @@ from app.mcp_server import mcp
 log = logging.getLogger("agent")
 
 
+# ─────────────────── Gemini retry / backoff ─────────────────────────
+
+RETRYABLE_CODES = {400, 503}
+MAX_ATTEMPTS = 5            # 1 initial + 4 retries
+BASE_DELAY = 1.0            # seconds
+MAX_DELAY = 16.0            # cap
+
+
+def _generate_with_backoff(client, *, model, contents, config):
+    """Call client.models.generate_content with exponential backoff on 400/503.
+
+    Why 400? Gemini occasionally returns 400 for transient/quirky internal
+    errors (overloaded model, malformed-feeling tool turns) that succeed on a
+    retry. Why 503? Standard "service unavailable" — always retry.
+
+    Backoff is exponential with jitter; non-retryable errors (auth, true
+    invalid-argument bugs in our schemas, etc.) re-raise immediately.
+    """
+    last_exc: Exception | None = None
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            return client.models.generate_content(
+                model=model, contents=contents, config=config,
+            )
+        except genai_errors.APIError as e:
+            code = getattr(e, "code", None)
+            if code not in RETRYABLE_CODES or attempt == MAX_ATTEMPTS:
+                raise
+            last_exc = e
+            delay = min(BASE_DELAY * (2 ** (attempt - 1)), MAX_DELAY)
+            delay += random.uniform(0, delay * 0.25)  # 0–25% jitter
+            log.warning(
+                "│  Gemini %s on attempt %d/%d — backing off %.1fs (%s)",
+                code, attempt, MAX_ATTEMPTS, delay,
+                _short(getattr(e, "message", str(e)), 120),
+            )
+            time.sleep(delay)
+    # Defensive: shouldn't be reached because the last attempt re-raises.
+    raise last_exc  # type: ignore[misc]
+
+
 def _short(v, n=140):
     s = str(v)
     return s if len(s) <= n else s[:n - 1] + "…"
 
 
-# Names of the render tools (Phase 2). Anything else proposed = invalid plan.
 RENDER_TOOLS = {
-    "render_show_grid",
-    "render_show_table",
-    "render_show_detail",
-    "render_bar_chart_ratings",
-    "render_pie_chart_genres",
-    "render_line_chart_premiered",
-    "render_metric_dashboard",
+    "render_pokemon_grid",
+    "render_pokemon_detail",
+    "render_stat_bar_chart",
+    "render_type_pie",
+    "render_hunt_tracker",
+    "render_hunt_list",
+    "render_shiny_dex_grid",
+    "render_odds_curve",
+    "render_method_compare",
+    "render_dashboard",
     "render_quiz",
-    "render_counter",
-    "render_rating_filter",
-    "render_toggle_summaries",
-    "render_accordion_faq",
+    "render_accordion_pokedex",
     "render_message",
 }
 
-# Tools the model can call directly during Phase 1.
-DATA_TOOLS = {"suggest_show_names", "fetch_shows", "watchlist"}
+DATA_TOOLS = {"suggest_pokemon", "fetch_pokemon", "hunts", "shiny_dex", "calc_odds"}
 
-# Virtual tool the model uses to declare its render plan and end Phase 1.
 PROPOSE_UI = "propose_ui"
 
 
-SYSTEM_PROMPT = f"""You are the agent inside a TV-show watchlist app. Your job has TWO phases.
+SYSTEM_PROMPT = f"""You are the agent inside a SHINY POKÉMON HUNT TRACKER app.
+You help the user manage active shiny hunts, look up Pokémon (with shiny sprites),
+visualize odds, and celebrate catches. The user is a serious shiny hunter.
 
 ═══════════ PHASE 1 — GATHER & PLAN ═══════════
 
-You have these data tools you can call freely:
-  • suggest_show_names(query, count) — IMPORTANT. fetch_shows is NAME-based,
-    so a query like "drama" returns shows whose TITLE contains "drama" (junk).
-    For ANY genre/mood/semantic query ("drama", "shows like Breaking Bad",
-    "top crime thrillers"), call suggest_show_names FIRST to get a list of
-    real titles, then call fetch_shows on each title individually. Skip this
-    tool ONLY when the user gave you an exact title.
-  • fetch_shows(query, limit) — search TVMaze by name. Best when the query
-    is already a specific show title.
-  • watchlist(action, show?, show_id?) — action ∈ {{list, add, remove, clear}}.
-      For "add" you must pass the FULL show dict you got from fetch_shows.
+Data tools you can call freely:
+
+  • suggest_pokemon(query, count) — IMPORTANT. PokeAPI is name/id-based.
+    For ANY semantic / vague query ("ghost types in Sword Shield",
+    "shiny-locked legendaries", "good masuda eggs"), call this FIRST to
+    get a list of real Pokémon names, then fetch_pokemon on each. Skip
+    only if the user gave you an exact Pokémon name.
+
+  • fetch_pokemon(name_or_id) — PokeAPI lookup. Returns sprites
+    (regular + shiny + animated where available), stats, types,
+    abilities, dex entry, generation, legendary/mythical flags.
+    Use lowercase hyphenated slugs ("alolan-vulpix", "giratina-origin").
+
+  • hunts(action, hunt?, hunt_id?, count?)
+       action ∈ {{list, start, increment, set_count, complete, cancel, clear}}
+       For "start": hunt = {{pokemon, method, game, base_gen?, charm?, notes?,
+                            sprite_shiny?, sprite?}}.
+       IMPORTANT: After calling fetch_pokemon, copy the sprite_shiny URL into
+       the hunt dict so the tracker widget can show the shiny sprite!
+
+  • shiny_dex(action, entry?, pokemon?)
+       action ∈ {{list, add, remove, clear}}
+       Usually you DON'T add to the dex manually — `hunts(complete, hunt_id)`
+       moves an active hunt into the dex automatically.
+
+  • calc_odds(method, base_gen, charm, encounters)
+       method ∈ {{random, masuda, chain_fishing, sos_chain_31,
+                  catch_combo_31, mass_outbreak, dynamax_adventure, raid_event}}
+       base_gen ∈ {{gen2-5 (1/8192), gen6+ (1/4096)}}
+       Returns p_per_encounter, one_in, p_cumulative, median_encounters.
 
 When you have all the data you need, call the SINGLE terminal tool:
 
   propose_ui(widgets=[...], reasoning="...")
 
-…where `widgets` is a LIST of one or more widget specs (rendered top-to-bottom
-in the dynamic panel). Each item is:
+…where `widgets` is a LIST of widget specs (rendered top-to-bottom). Each item:
   {{"widget": "render_xxx", "args": {{ ... }}}}
 
-Available widgets and their arg shapes:
+Available widgets and arg shapes:
 
   STATIC:
-  - render_show_grid          args: {{"shows": [...], "title": "..."}}
-  - render_show_table         args: {{"shows": [...], "title": "..."}}
-  - render_show_detail        args: {{"show": {{...}}}}
-  - render_bar_chart_ratings  args: {{"shows": [...], "title": "..."}}
-  - render_pie_chart_genres   args: {{"shows": [...], "title": "..."}}
-  - render_line_chart_premiered args: {{"shows": [...], "title": "..."}}
-  - render_metric_dashboard   args: {{"shows": [...], "title": "..."}}
+  - render_pokemon_grid       args: {{"pokemon": [pokemon_dicts...], "title": "..."}}
+  - render_pokemon_detail     args: {{"pokemon": pokemon_dict}}
+                              (Shows REGULAR vs SHINY sprite side-by-side, stat
+                              bars, types, dex entry. Use this for any "show me
+                              X" request — it's the visual centerpiece.)
+  - render_stat_bar_chart     args: {{"pokemon": [pokemon_dicts...], "title": "..."}}
+  - render_type_pie           args: {{"pokemon": [pokemon_dicts...], "title": "..."}}
+  - render_odds_curve         args: {{"method": "...", "base_gen": "gen6+",
+                                       "charm": false, "encounters_at": int,
+                                       "max_encounters": int}}
+  - render_method_compare     args: {{"base_gen": "gen6+", "charm": false}}
   - render_message            args: {{"title": "...", "body_markdown": "..."}}
 
-  INTERACTIVE (use these whenever the user wants something they can poke at):
+  STATE-AUGMENTED (server fills data from disk; you only pass identifiers):
+  - render_hunt_tracker       args: {{"hunt_id": int}}    ← THE HERO WIDGET.
+                              Live encounter counter that PERSISTS to hunts.json
+                              on every tap. +1/+10/+50/-1/Reset/Mark Caught
+                              buttons. Call this whenever the user wants to
+                              "open" / "view" / "track" a specific hunt.
+  - render_hunt_list          args: {{}}  (server pulls all active hunts)
+  - render_shiny_dex_grid     args: {{}}  (server pulls all caught shinies)
+  - render_dashboard          args: {{}}  (overview KPIs over hunts + dex)
+
+  INTERACTIVE:
   - render_quiz               args: {{"topic": "...", "questions": [
                                    {{"question": "...", "choices": ["...","..."],
-                                     "answer": "<verbatim text of the correct choice>",
+                                     "answer": "<verbatim text of correct choice>",
                                      "explanation": "..."}}, ...]}}
-                              CRITICAL: `answer` MUST be the EXACT, VERBATIM text of
-                              one of the strings in `choices` (not "A"/"B"/"C"/"D" —
-                              models routinely shuffle the letter and the choice).
-                              Example:
-                                choices: ["Albuquerque, NM", "Phoenix, AZ", ...]
-                                answer:  "Albuquerque, NM"   ← copy-paste the string
-                              The widget itself derives the letter at render time.
-                              (Buttons reveal correct/incorrect feedback live.)
-  - render_counter            args: {{"label": "...", "start": int, "step": int}}
-                              (+ / − / Reset. Good for "episodes watched".)
-  - render_rating_filter      args: {{"shows": [...], "title": "..."}}
-                              (Slider sets a min-rating threshold over a table.)
-  - render_toggle_summaries   args: {{"shows": [...], "title": "..."}}
-                              (Switch hides/shows the summary text on cards.)
-  - render_accordion_faq      args: {{"items": [{{"title": "...", "body": "markdown"}}, ...],
+                              CRITICAL: `answer` MUST be the EXACT verbatim text
+                              of one of the choices, not "A"/"B"/"C"/"D".
+  - render_accordion_pokedex  args: {{"items": [{{"title": "...", "body": "markdown"}}, ...],
                                        "title": "..."}}
-                              (Collapsible sections — great for ranked lists,
-                              episode notes, FAQ-style breakdowns.)
-
-  reasoning: 1–2 sentences explaining your widget choice(s).
 
 ═══════════ PHASE 2 — RENDER ═══════════
-The server stacks every widget in your list into ONE Prefab page. Do NOT call
-render_* tools yourself — they are not exposed. Only `propose_ui`.
+Server stacks every widget in your list into ONE Prefab page. Do NOT call
+render_* tools yourself.
 
 ═══════════ HARD RULES ═══════════
   1. Call propose_ui EXACTLY ONCE per turn, at the end.
-  2. If the user asks for MULTIPLE views in one message ("show as a table AND
-     bar-chart their ratings"), include EACH as a separate item in `widgets`,
-     IN THE ORDER THE USER ASKED. Do not collapse to a single widget.
-  3. If the user asks for one thing, the list has one item.
-  4. Widget choice rules of thumb:
-       "bar chart"        → render_bar_chart_ratings
-       "pie chart" / "genre breakdown" → render_pie_chart_genres
-       "line chart"       → render_line_chart_premiered
-       "table"            → render_show_table
-       "dashboard" / "overview" → render_metric_dashboard
-       "quiz"             → render_quiz (write 4–6 A/B/C/D questions yourself)
-       single-show detail → render_show_detail
-       generic listing    → render_show_grid
-       text-only / errors → render_message
-  5. If the user said "add to my watchlist", actually call watchlist(add) for
-     each show first, then propose the UI.
-  6. The args you pass to each widget are forwarded verbatim — use the show
-     dicts you got from fetch_shows / watchlist as-is.
+  2. After starting a hunt, ALWAYS render_hunt_tracker for that new hunt
+     (so the user sees the live counter immediately).
+  3. After a fetch_pokemon, prefer render_pokemon_detail (sprite + shiny
+     side-by-side is the headline view) unless the user asked for something
+     specific like "stats" or "compare".
+  4. For multi-Pokémon visualizations, call fetch_pokemon for each first
+     to get full data, then pass the LIST of dicts to the widget.
+  5. When user asks for shiny odds visualization, default to:
+       render_odds_curve for ONE method
+       render_method_compare for ALL methods
+  6. Quiz answers MUST be verbatim choice text.
+  7. The user is a shiny hunter — be enthusiastic when they catch one. ✨
 """
-
-
-# ─────────────────── schema sanitizer ─────────
 
 
 def _sanitize_schema(schema: dict[str, Any]) -> dict[str, Any]:
@@ -187,16 +228,14 @@ def _propose_ui_decl() -> gtypes.FunctionDeclaration:
         name=PROPOSE_UI,
         description=(
             "TERMINAL tool. Call exactly once when ready to display the dynamic panel. "
-            "Supply a LIST of widget specs that will be stacked top-to-bottom in the panel. "
-            "If the user asked for several views in one message (e.g. 'table AND bar chart'), "
-            "include each as a separate item in the widgets list, in user-asked order."
+            "Supply a LIST of widget specs that will be stacked top-to-bottom in the panel."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "widgets": {
                     "type": "array",
-                    "description": "Ordered list of widgets to stack in the dynamic panel.",
+                    "description": "Ordered list of widgets to stack.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -207,7 +246,7 @@ def _propose_ui_decl() -> gtypes.FunctionDeclaration:
                             },
                             "args": {
                                 "type": "object",
-                                "description": "Keyword args for that widget. See system prompt.",
+                                "description": "Keyword args. See system prompt for shapes.",
                             },
                         },
                         "required": ["widget", "args"],
@@ -221,9 +260,6 @@ def _propose_ui_decl() -> gtypes.FunctionDeclaration:
             "required": ["widgets", "reasoning"],
         },
     )
-
-
-# ─────────────────────────── session ──────────────────────────
 
 
 class Session:
@@ -285,16 +321,9 @@ class Session:
         self.tool_log.clear()
         self.last_html = None
 
-    # ────────── phase 2: server-side render ──────────
     def _execute_plan(self, widgets_list: list[dict[str, Any]]) -> tuple[str | None, str | None]:
-        """Compose all widgets in `widgets_list` into ONE PrefabApp page.
-
-        widgets_list: [{"widget": "render_xxx", "args": {...}}, ...]
-        """
         if not widgets_list:
             return None, "Plan contained no widgets."
-        # Validate widget names; let widgets.compose render an inline error
-        # for any unknown ones so the rest still draw.
         from app import widgets as W
         try:
             html = W.compose(widgets_list)
@@ -302,16 +331,13 @@ class Session:
             return None, f"compose() failed: {type(e).__name__}: {e}"
         return html, None
 
-    # ────────── main turn ──────────
-    async def turn(self, user_text: str, *, max_steps: int = 8) -> dict[str, Any]:
+    async def turn(self, user_text: str, *, max_steps: int = 10) -> dict[str, Any]:
         tools = await self._ensure_tools()
         self.transcript.append({"role": "user", "text": user_text})
         self.history.append(gtypes.Content(role="user", parts=[gtypes.Part(text=user_text)]))
 
         config = gtypes.GenerateContentConfig(
-            tools=tools,
-            system_instruction=SYSTEM_PROMPT,
-            temperature=0.4,
+            tools=tools, system_instruction=SYSTEM_PROMPT, temperature=0.4,
         )
 
         text_reply_parts: list[str] = []
@@ -321,15 +347,13 @@ class Session:
 
         log.info("┌─ turn[%s] user: %s", self.id, _short(user_text))
         log.info("│  PHASE 1 — gather + plan")
-
         for step in range(max_steps):
             log.info("│  step %d: calling %s …", step + 1, self.model)
-            resp = self.client.models.generate_content(
-                model=self.model, contents=self.history, config=config,
+            resp = _generate_with_backoff(
+                self.client, model=self.model, contents=self.history, config=config,
             )
             cand = resp.candidates[0] if resp.candidates else None
             if cand is None or cand.content is None:
-                log.info("│  (no candidate, breaking)")
                 break
             self.history.append(cand.content)
             parts = cand.content.parts or []
@@ -341,7 +365,6 @@ class Session:
                     log.info("│  model text: %s", _short(tx))
 
             if not fn_calls:
-                log.info("│  no more tool calls — done.")
                 break
 
             response_parts: list[gtypes.Part] = []
@@ -351,22 +374,15 @@ class Session:
                 log.info("│  → tool: %s args=%s", fc.name, _short(args, 200))
 
                 if fc.name == PROPOSE_UI:
-                    raw_widgets = args.get("widgets") or []
-                    # Defensive: also accept legacy single-widget shape
-                    if not raw_widgets and args.get("widget"):
-                        raw_widgets = [{"widget": args["widget"], "args": args.get("args") or {}}]
-                    # Normalize each item
-                    norm_widgets = []
-                    for w in raw_widgets:
-                        if isinstance(w, dict) and w.get("widget"):
-                            norm_widgets.append({"widget": w["widget"], "args": w.get("args") or {}})
-                    plan = {
-                        "widgets": norm_widgets,
-                        "reasoning": args.get("reasoning") or "",
-                    }
-                    names = [w["widget"] for w in norm_widgets]
+                    raw = args.get("widgets") or []
+                    if not raw and args.get("widget"):
+                        raw = [{"widget": args["widget"], "args": args.get("args") or {}}]
+                    norm = [{"widget": w["widget"], "args": w.get("args") or {}}
+                            for w in raw if isinstance(w, dict) and w.get("widget")]
+                    plan = {"widgets": norm, "reasoning": args.get("reasoning") or ""}
+                    names = [w["widget"] for w in norm]
                     log.info("│  ★ PLAN: %d widget(s) %s — %s",
-                             len(norm_widgets), names, _short(plan["reasoning"], 120))
+                             len(norm), names, _short(plan["reasoning"], 120))
                     summary = f"propose_ui → [{', '.join(names) or '∅'}]"
                     turn_tool_calls.append({"name": PROPOSE_UI, "summary": summary,
                                             "reasoning": plan["reasoning"]})
@@ -379,11 +395,10 @@ class Session:
                     continue
 
                 if fc.name in RENDER_TOOLS:
-                    # Defensive: model tried to call render_* directly. Reject.
                     log.warning("│  rejecting direct render call: %s", fc.name)
                     response_parts.append(gtypes.Part(function_response=gtypes.FunctionResponse(
                         name=fc.name,
-                        response={"error": f"{fc.name} is not callable. Use propose_ui(widget={fc.name!r}, args=...)."},
+                        response={"error": f"{fc.name} is not callable. Use propose_ui."},
                     )))
                     continue
 
@@ -399,9 +414,8 @@ class Session:
 
             self.history.append(gtypes.Content(role="user", parts=response_parts))
             if saw_propose:
-                break  # Phase 1 complete
+                break
 
-        # ─── PHASE 2 ───
         log.info("│  PHASE 2 — render")
         if plan is not None:
             new_html, plan_error = self._execute_plan(plan["widgets"])
@@ -422,7 +436,7 @@ class Session:
             from app import widgets
             new_html = widgets.message(
                 "No widget proposed",
-                "\n".join(text_reply_parts) or "_(model returned no content)_"
+                "\n".join(text_reply_parts) or "_(model returned no content)_",
             )
 
         if new_html is not None:
@@ -430,29 +444,31 @@ class Session:
 
         reply = "\n".join(p.strip() for p in text_reply_parts if p.strip()) or ""
         self.transcript.append({
-            "role": "assistant",
-            "text": reply,
-            "tool_calls": turn_tool_calls,
-            "plan": plan,
+            "role": "assistant", "text": reply,
+            "tool_calls": turn_tool_calls, "plan": plan,
         })
         plan_names = [w["widget"] for w in plan["widgets"]] if plan else None
         log.info("└─ turn done. tool_calls=%d plan=%s", len(turn_tool_calls), plan_names)
 
         return {
-            "reply": reply,
-            "html": new_html,
-            "tool_calls": turn_tool_calls,
-            "plan": plan,
+            "reply": reply, "html": new_html,
+            "tool_calls": turn_tool_calls, "plan": plan,
             "transcript": self.transcript,
         }
 
     @staticmethod
     def _summarize_tool_call(name: str, args: dict[str, Any], result: Any) -> str:
-        if name == "fetch_shows":
-            return f"fetch_shows(query={args.get('query')!r}) → {len(result) if isinstance(result, list) else '?'} shows"
-        if name == "watchlist":
-            n = len(result.get("items", [])) if isinstance(result, dict) else "?"
-            return f"watchlist({args.get('action')}) → {n} items"
+        if name == "suggest_pokemon":
+            return f"suggest_pokemon({args.get('query')!r}) → {len(result) if isinstance(result, list) else '?'} names"
+        if name == "fetch_pokemon":
+            n = result.get("name") if isinstance(result, dict) else "?"
+            return f"fetch_pokemon({args.get('name_or_id')!r}) → {n}"
+        if name == "hunts":
+            return f"hunts({args.get('action')}) — {result.get('message', '') if isinstance(result, dict) else ''}"
+        if name == "shiny_dex":
+            return f"shiny_dex({args.get('action')}) — {result.get('message', '') if isinstance(result, dict) else ''}"
+        if name == "calc_odds":
+            return f"calc_odds({args.get('method')}, charm={args.get('charm')}) → 1/{result.get('one_in', '?')}"
         return name
 
 

@@ -1,0 +1,15 @@
+[
+  {
+    "id": 1,
+    "pokemon": "ralts",
+    "method": "random",
+    "game": "emerald",
+    "base_gen": "gen2-5",
+    "charm": true,
+    "encounter_count": 209,
+    "started_at": 1778855054,
+    "notes": "",
+    "sprite_shiny": "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/shiny/280.png",
+    "sprite": "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/280.png"
+  }
+]
