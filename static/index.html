@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Watchlist MCP Host</title>
+<link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div id="app">
+    <aside id="sidebar">
+      <header class="side-header">
+        <h2>Watchlist Agent</h2>
+        <button id="clear-btn" title="Clear session and de-render">Clear all</button>
+      </header>
+
+      <div id="history" aria-live="polite"></div>
+      <div id="thinking" hidden>
+        <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+        <span class="t-label">agent is thinking…</span>
+      </div>
+
+      <form id="chat-form">
+        <textarea id="chat-input" rows="3"
+          placeholder="e.g. fetch some drama shows, add the top 5 to my watchlist, then bar-chart their ratings"></textarea>
+        <button id="send-btn" type="submit">Send ▸</button>
+      </form>
+      <div id="status"></div>
+    </aside>
+
+    <div id="resizer" title="Drag to resize"></div>
+
+    <main id="dynamic">
+      <iframe id="dyn-frame" title="Dynamic Prefab UI" src="/current"></iframe>
+    </main>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

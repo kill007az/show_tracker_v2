@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "WebFetch(domain:gofastmcp.com)",
+      "WebFetch(domain:prefab.prefect.io)",
+      "PowerShell(conda run -n prefab-assign pip install \"fastmcp[apps]\" \"google-genai\" fastapi \"uvicorn[standard]\" httpx python-dotenv jinja2 2>&1)",
+      "Bash(cat \"C:/Users/abhin/anaconda3/envs/prefab-assign/Lib/site-packages/prefab_ui/app.py\" | head -120)",
+      "Read(//c/Users/abhin/anaconda3/envs/prefab-assign/Lib/site-packages/prefab_ui/**)"
+    ]
+  }
+}
